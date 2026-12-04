@@ -5,15 +5,21 @@ set -euo pipefail
 image=${1:?Pass the tag of a built Keystone Home Assistant app image.}
 manifest="$(dirname "${BASH_SOURCE[0]}")/../home-assistant/keystone/config.yaml"
 
-# Check the packaged launcher and base image agree on the default features
-# without starting the model downloads that a normal first boot performs.
+# Check that amd64 builds from the Intel image and that the packaged launcher and
+# base image agree on the default features, without starting the model downloads
+# that a normal first boot performs.
 docker run --rm -i --network none --entrypoint python3 "$image" -c '
 import os
+import platform
 import runpy
 import sys
 
+import onnxruntime
 import yaml
 from keystone.config import load_config
+
+if platform.machine() == "x86_64":
+    assert "OpenVINOExecutionProvider" in onnxruntime.get_available_providers(), "amd64 app lacks the Intel image"
 
 options = yaml.safe_load(sys.stdin)["options"] | {"controller_ip": "192.0.2.10"}
 launcher = runpy.run_path("/app/ha-run.py")

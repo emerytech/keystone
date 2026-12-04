@@ -57,6 +57,11 @@ def probe_device_access(path: Path) -> DeviceAccess | None:
     return DeviceAccess(accessible=os.access(path, os.R_OK | os.W_OK), gid=gid)
 
 
+def has_group_access(gid: int) -> bool:
+    """Return True if group ``gid`` permissions already apply to this process, or it is root."""
+    return os.getuid() == 0 or gid == os.getgid() or gid in os.getgroups()
+
+
 @lru_cache(maxsize=1)
 def probe_render_nodes() -> tuple[RenderNode, ...]:
     if sys.platform != "linux":

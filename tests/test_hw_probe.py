@@ -37,6 +37,8 @@ def linux_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(hw_probe, "KFD_DEVICE", dev / "kfd")
     monkeypatch.setattr(hw_probe, "_NVIDIA", dev / "nvidia0")
     monkeypatch.setattr(hw_probe, "DEFAULT_VAAPI_DEVICE", str(dri / "renderD128"))
+    # Fake device files belong to the test user's own group.
+    monkeypatch.setattr(hw_probe, "has_group_access", lambda _gid: False)
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
@@ -108,6 +110,42 @@ def test_kfd_access_and_owning_group(linux_devices, monkeypatch, accessible):
 
     monkeypatch.setattr(os, "access", access)
     assert hw_probe.probe_device_access(kfd) == hw_probe.DeviceAccess(accessible, kfd.stat().st_gid)
+
+
+def test_group_access_counts_primary_supplementary_and_root(monkeypatch):
+    monkeypatch.setattr(os, "getuid", lambda: 1000)
+    monkeypatch.setattr(os, "getgid", lambda: 1000)
+    monkeypatch.setattr(os, "getgroups", lambda: [103])
+    assert hw_probe.has_group_access(1000) and hw_probe.has_group_access(103)
+    assert not hw_probe.has_group_access(44)
+    monkeypatch.setattr(os, "getuid", lambda: 0)
+    assert hw_probe.has_group_access(44)
+
+
+@pytest.mark.parametrize("in_group", [False, True])
+def test_render_node_hint_blames_device_policy_once_group_applies(linux_devices, monkeypatch, in_group):
+    # A Home Assistant app without video: true sees the host's render node, and
+    # Keystone already has its group, but the container's device cgroup denies it.
+    dev, sysfs = linux_devices
+    render = _render_node(dev, sysfs, "renderD128", "0x8086")
+    gid = render.stat().st_gid
+    monkeypatch.setattr(os, "access", lambda *_: False)
+    monkeypatch.setattr(hw_probe, "has_group_access", lambda group: in_group and group == gid)
+    monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("FFmpeg must not run on a blocked node"))
+    monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (CPU,))
+
+    if in_group:
+        expected = (
+            f"{render} is blocked although Keystone is in its owning group (GID {gid}). "
+            "Pass the device through to the container or VM, for example with Docker's --device option."
+        )
+    else:
+        expected = (
+            f"{render} requires read/write access. Give the Keystone process access via "
+            f"the render node's owning group (GID {gid})."
+        )
+    report = acceleration_diagnostics(AccelerationConfig(ffmpeg_device=str(render)), "ffmpeg")
+    assert report["diagnostics"] == [expected]
 
 
 @pytest.mark.parametrize("failure", [None, "permission", "driver", "timeout", "executable"])
