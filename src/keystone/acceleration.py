@@ -20,10 +20,10 @@ if TYPE_CHECKING:
 
 
 def _access_hint(path: str, gid: int, owner: str) -> str:
-    if hw_probe.has_group_access(gid):
+    if hw_probe.permissions_allow_rw(path):
         # The kernel's device policy (cgroup) denies the node despite its permissions.
         return (
-            f"{path} is blocked although Keystone is in its owning group (GID {gid}). "
+            f"{path} is blocked although its permissions give Keystone read/write access. "
             "Pass the device through to the container or VM, for example with Docker's --device option."
         )
     return (

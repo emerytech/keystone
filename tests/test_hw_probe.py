@@ -37,8 +37,8 @@ def linux_devices(tmp_path, monkeypatch):
     monkeypatch.setattr(hw_probe, "KFD_DEVICE", dev / "kfd")
     monkeypatch.setattr(hw_probe, "_NVIDIA", dev / "nvidia0")
     monkeypatch.setattr(hw_probe, "DEFAULT_VAAPI_DEVICE", str(dri / "renderD128"))
-    # Fake device files belong to the test user's own group.
-    monkeypatch.setattr(hw_probe, "has_group_access", lambda _gid: False)
+    # Fake device files are regular files the test user can read and write.
+    monkeypatch.setattr(hw_probe, "permissions_allow_rw", lambda _path: False)
     hw_probe.probe_render_nodes.cache_clear()
     hw_probe._probe_vaapi_ffmpeg.cache_clear()
     ort_runtime.probe_openvino_devices.cache_clear()
@@ -112,31 +112,48 @@ def test_kfd_access_and_owning_group(linux_devices, monkeypatch, accessible):
     assert hw_probe.probe_device_access(kfd) == hw_probe.DeviceAccess(accessible, kfd.stat().st_gid)
 
 
-def test_group_access_counts_primary_supplementary_and_root(monkeypatch):
-    monkeypatch.setattr(os, "getuid", lambda: 1000)
-    monkeypatch.setattr(os, "getgid", lambda: 1000)
-    monkeypatch.setattr(os, "getgroups", lambda: [103])
-    assert hw_probe.has_group_access(1000) and hw_probe.has_group_access(103)
-    assert not hw_probe.has_group_access(44)
+def test_permissions_allow_rw_checks_the_mode_bits_that_apply(tmp_path, monkeypatch):
+    node = tmp_path / "renderD128"
+    assert not hw_probe.permissions_allow_rw(node)
+    node.touch()
+    st = node.stat()
+    monkeypatch.setattr(os, "getuid", lambda: st.st_uid + 1)
+    monkeypatch.setattr(os, "getgid", lambda: st.st_gid + 1)
+    monkeypatch.setattr(os, "getgroups", lambda: [st.st_gid])
+    for mode, allowed in ((0o660, True), (0o640, False), (0o606, False)):
+        node.chmod(mode)
+        assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
+
+    monkeypatch.setattr(os, "getgroups", lambda: [])
+    for mode, allowed in ((0o660, False), (0o666, True)):
+        node.chmod(mode)
+        assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
+
+    monkeypatch.setattr(os, "getuid", lambda: st.st_uid)
+    for mode, allowed in ((0o600, True), (0o066, False)):
+        node.chmod(mode)
+        assert hw_probe.permissions_allow_rw(node) is allowed, oct(mode)
+
     monkeypatch.setattr(os, "getuid", lambda: 0)
-    assert hw_probe.has_group_access(44)
+    node.chmod(0o000)
+    assert hw_probe.permissions_allow_rw(node)
 
 
-@pytest.mark.parametrize("in_group", [False, True])
-def test_render_node_hint_blames_device_policy_once_group_applies(linux_devices, monkeypatch, in_group):
+@pytest.mark.parametrize("permitted", [False, True])
+def test_render_node_hint_blames_device_policy_when_permissions_allow(linux_devices, monkeypatch, permitted):
     # A Home Assistant app without video: true sees the host's render node, and
     # Keystone already has its group, but the container's device cgroup denies it.
     dev, sysfs = linux_devices
     render = _render_node(dev, sysfs, "renderD128", "0x8086")
     gid = render.stat().st_gid
     monkeypatch.setattr(os, "access", lambda *_: False)
-    monkeypatch.setattr(hw_probe, "has_group_access", lambda group: in_group and group == gid)
+    monkeypatch.setattr(hw_probe, "permissions_allow_rw", lambda path: permitted and Path(path) == render)
     monkeypatch.setattr(subprocess, "run", lambda *a, **kw: pytest.fail("FFmpeg must not run on a blocked node"))
     monkeypatch.setattr("keystone.acceleration.available_providers", lambda: (CPU,))
 
-    if in_group:
+    if permitted:
         expected = (
-            f"{render} is blocked although Keystone is in its owning group (GID {gid}). "
+            f"{render} is blocked although its permissions give Keystone read/write access. "
             "Pass the device through to the container or VM, for example with Docker's --device option."
         )
     else:
